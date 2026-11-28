@@ -460,11 +460,11 @@ function buildRel() {
     for (const k of Object.keys(caret)) delete caret[k];
     buildBubbles();
   }, { label: p.byRelTitle, small: true }) : null;
-  el.rel.replaceChildren(
+  el.rel.replaceChildren(...[
     h('div', { class: 'card' }, h('div', { class: 'list-row' },
       h('span', { class: 'row-text' }, h('span', { class: 'row-title' }, p.byRelTitle), h('span', { class: 'caption' }, p.byRelCaption)),
       toggle(byRel(), (v) => { S.draft.byRelationship = v; saveDraft(); buildRel(); buildBubbles(); }, p.byRelTitle))),
-    el.relTabs, el.relTabs ? el.relNote : null);
+    el.relTabs, el.relTabs ? el.relNote : null].filter(Boolean)); // native replaceChildren prints null as text
   updateRelCounts();
 }
 
