@@ -531,7 +531,7 @@ function mount(app, gw) {
             if (step.attachment) {
                 const meta = readMeta(step.attachment.uploadId);
                 if (!meta) throw Object.assign(new Error('UPLOAD_MISSING'), { code: 'UPLOAD_MISSING' });
-                media = { buffer: fs.readFileSync(uploadPath(meta.id)), mimeType: meta.mime, fileName: meta.name };
+                media = { file: uploadPath(meta.id), mimeType: meta.mime, fileName: meta.name };
             }
             // Audio carries no caption on WhatsApp: send the bubble text first so it isn't lost
             if (media && step.text.trim() && (/^audio\//.test(media.mimeType) || /\.(mp3|ogg|wav|m4a|aac)$/i.test(media.fileName))) {
