@@ -6,6 +6,7 @@ import {
   S, on, emit, MAX_BUBBLES, MAX_ATTACHMENTS, MAX_UPLOAD, TONES, account, isLinked, anyLinked,
   spin, interpolate, mediaKind, formatSize, initials, selectedCount, estimateMinutes, delayRange,
 } from '../store.js';
+import { prepareFile } from '../compress.js';
 import { saveDraft, saveSettings, refreshCampaign } from '../actions.js';
 
 const ACCOUNTS = ['personal', 'business', 'dual'];
@@ -151,7 +152,7 @@ function buildBubbles({ enterIndex = -1, fade = false } = {}) {
   const separate = S.draft.attachments.filter((a) => !(a.bubbleIndex >= 0 && a.bubbleIndex < b.length)).map(attachmentCard);
   const pending = uploads.map((u) => h('div', { class: 'att-card uploading' },
     h('div', { class: 'att-row' }, tile('upload', 'teal', 44),
-      h('div', { class: 'row-text' }, h('span', { class: 'att-name' }, u.name), h('span', { class: 'caption' }, c.uploading(u.progress)),
+      h('div', { class: 'row-text' }, h('span', { class: 'att-name' }, u.name), h('span', { class: 'caption' }, uploadCaption(u)),
         h('div', { class: 'progress' }, h('i', { style: { width: u.progress + '%' } }))))));
   const pills = h('div', { class: 'chips' },
     pill(c.addNickname, 'blue', () => insertVariable('{Nickname}')),
@@ -241,13 +242,22 @@ function attachmentCard(att) {
 
 async function pickFiles(files) {
   const c = t().compose;
-  for (const file of files) {
+  for (let file of files) {
     if (S.draft.attachments.length + uploads.length >= MAX_ATTACHMENTS) { toast(c.attachFull, 'orange'); break; }
-    if (file.size > MAX_UPLOAD) { toast(c.tooBig(file.name), 'red'); continue; }
-    const u = { key: Math.random(), name: file.name, progress: 0 };
+    const u = { key: Math.random(), name: file.name, progress: 0, compressing: true, video: file.type.startsWith('video/') };
     uploads.push(u);
     buildBubbles();
+    const drop = () => { uploads = uploads.filter((x) => x !== u); buildBubbles(); };
     let last = 0;
+    try {
+      file = await prepareFile(file, (p) => {
+        u.progress = p;
+        if (p - last >= 2 || p === 100) { last = p; buildUploadProgress(); }
+      });
+    } catch (e) { drop(); toast(c.videoTooLong(u.name), 'red'); continue; }
+    u.compressing = false; u.progress = 0; last = 0;
+    buildUploadProgress();
+    if (file.size > MAX_UPLOAD) { drop(); toast(c.tooBig(file.name), 'red'); continue; }
     try {
       const res = await upload(file, (p) => {
         u.progress = p;
@@ -263,12 +273,17 @@ async function pickFiles(files) {
   }
 }
 
+function uploadCaption(u) {
+  const c = t().compose;
+  return !u.compressing ? c.uploading(u.progress) : u.video ? c.compressingVideo(u.progress) : c.compressingPhoto;
+}
+
 function buildUploadProgress() {
   const c = t().compose;
   el.bubbles.querySelectorAll('.att-card.uploading').forEach((card, i) => {
     const u = uploads[i];
     if (!u) return;
-    card.querySelector('.caption').textContent = c.uploading(u.progress);
+    card.querySelector('.caption').textContent = uploadCaption(u);
     card.querySelector('.progress i').style.width = u.progress + '%';
   });
 }

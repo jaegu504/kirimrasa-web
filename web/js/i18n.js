@@ -83,6 +83,8 @@ const id = {
       'Ketuk Kirim. Kemajuannya tampil di tab Status, dan tetap jalan walau halaman ditutup.',
     ],
     tooBig: (name) => `"${name}" lebih dari 16 MB. Pilih file yang lebih kecil.`,
+    compressingVideo: (p) => `Mengompres video… ${p}%`, compressingPhoto: 'Mengecilkan foto…',
+    videoTooLong: (name) => `Video "${name}" terlalu panjang untuk dikecilkan di bawah 16 MB. Potong dulu videonya jadi lebih pendek, lalu pilih lagi.`,
     draftFailed: 'Draf belum tersimpan. Periksa koneksi.',
   },
 
@@ -266,6 +268,8 @@ const tr = {
       "Gönder'e dokunun. İlerleme Durum sekmesinde görünür ve sayfa kapansa da devam eder.",
     ],
     tooBig: (name) => `"${name}" 16 MB'tan büyük. Daha küçük bir dosya seçin.`,
+    compressingVideo: (p) => `Video sıkıştırılıyor… %${p}`, compressingPhoto: 'Fotoğraf küçültülüyor…',
+    videoTooLong: (name) => `"${name}" videosu 16 MB'ın altına sığdırılamayacak kadar uzun. Önce videoyu kısaltın, sonra tekrar seçin.`,
     draftFailed: 'Taslak kaydedilemedi. Bağlantıyı kontrol edin.',
   },
 
