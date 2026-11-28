@@ -1,6 +1,6 @@
 // "Kirim" tab — mirrors ui/screens/composer/ComposerScreen.kt (+ WhatsAppPreviewBubble, AttachmentCard).
 import { api, upload, uploadUrl, errText } from '../api.js';
-import { h, icon, tile, segmented, pill, iconButton, sectionHeader, largeTitle, toast, openDialog, replay } from '../dom.js';
+import { h, icon, tile, segmented, toggle, pill, iconButton, sectionHeader, largeTitle, toast, openDialog, replay } from '../dom.js';
 import { t } from '../i18n.js';
 import {
   S, on, emit, MAX_BUBBLES, MAX_ATTACHMENTS, MAX_UPLOAD, TONES, account, isLinked, anyLinked,
@@ -8,6 +8,8 @@ import {
 } from '../store.js';
 import { prepareFile } from '../compress.js';
 import { saveDraft, saveSettings, refreshCampaign } from '../actions.js';
+import { TABS, tabFor } from '../personal.js';
+import { openReview } from './review.js';
 
 const ACCOUNTS = ['personal', 'business', 'dual'];
 const MEDIA_ICON = { image: ['image', 'pink'], video: ['video', 'indigo'], audio: ['audio', 'orange'], document: ['file', 'blue'] };
@@ -22,6 +24,16 @@ let aiBusy = false;
 let aiError = '';
 let showOptions = false;
 let sending = false;
+let relTab = 'GENERAL';  // composer tab while "Template per jenis hubungan" is on
+
+const personalOn = () => S.settings?.personalMessages === true;
+const byRel = () => personalOn() && S.draft.byRelationship === true;
+/** Bubble texts being edited: Umum, or the open relationship tab. */
+function B() {
+  if (!byRel() || relTab === 'GENERAL') return S.draft.bubbles;
+  const tpl = (S.draft.templates ||= {});
+  return (tpl[relTab] ||= ['']);
+}
 
 export function render(container) {
   root = container;
@@ -71,6 +83,7 @@ export function render(container) {
             h('span', { class: 'row-text' }, h('span', { class: 'caption' }, c.to), el.recipients),
             icon('right', 22, 'chev'))),
         sectionHeader(c.writeMessage),
+        el.rel = h('div', { class: 'stack-12' }),
         el.bubbles,
         h('div', { class: 'action-tiles' },
           h('button', { type: 'button', class: 'card action-tile press', onclick: () => {
@@ -90,6 +103,7 @@ export function render(container) {
         h('div', { class: 'stack-8 send-block' }, el.send, el.estimate))));
 
   buildOptions();
+  buildRel();
   buildBubbles();
   updateStatus();
   updateRecipients();
@@ -99,8 +113,9 @@ export function render(container) {
 export function onShow() { updateRecipients(); updatePreview(); }
 
 on('accounts', () => root && updateStatus());
-on('contacts', () => root && (updateRecipients(), updatePreview()));
+on('contacts', () => root && (updateRecipients(), updatePreview(), updateRelCounts()));
 on('settings', (p) => { if (root && (p.defaults || p.antiBan)) { updatePreview(); updateSend(); updateWarning(); } });
+on('settings', (p) => { if (root && 'personalMessages' in p) render(root); });
 
 // ---------- account status ----------
 function statusLabel(acc, prefix) {
@@ -131,11 +146,11 @@ function updateRecipients() {
 // ---------- bubbles ----------
 function buildBubbles({ enterIndex = -1, fade = false } = {}) {
   const c = t().compose;
-  const b = S.draft.bubbles;
+  const b = B();
   const nodes = b.map((text, i) => {
     const ta = h('textarea', {
       class: 'field bubble-input', rows: 3, placeholder: c.placeholder, 'aria-label': c.bubble(i + 1),
-      oninput: (e) => { S.draft.bubbles[i] = e.target.value; caret[i] = null; changed(); },
+      oninput: (e) => { B()[i] = e.target.value; caret[i] = null; changed(); },
       onfocus: () => { lastFocus = i; },
       onblur: (e) => { caret[i] = [e.target.selectionStart, e.target.selectionEnd]; },
     });
@@ -158,6 +173,7 @@ function buildBubbles({ enterIndex = -1, fade = false } = {}) {
     pill(c.addNickname, 'blue', () => insertVariable('{Nickname}')),
     pill(c.addCompany, 'orange', () => insertVariable('{Company}')),
     pill(c.addPromo, 'orange', () => insertVariable('{Custom_1}')),
+    personalOn() ? pill(t().personal.addContext, 'purple', () => insertVariable('{Konteks}')) : null,
     b.length < MAX_BUBBLES ? pill(c.addBubble, 'fill', addBubble) : null);
   el.bubbles.replaceChildren(...nodes, ...separate, ...pending, pills);
   el.bubbles.classList.toggle('ai-busy', aiBusy);
@@ -169,6 +185,7 @@ function changed(save = true) {
   updatePreview();
   updateSend();
   updateWarning();
+  updateRelCounts();
 }
 
 function insertVariable(v) {
@@ -178,15 +195,15 @@ function insertVariable(v) {
   const [s, e] = caret[i] || [ta.value.length, ta.value.length];
   ta.setRangeText(v, s, e, 'end');
   caret[i] = [ta.selectionStart, ta.selectionEnd];
-  S.draft.bubbles[i] = ta.value;
+  B()[i] = ta.value;
   ta.focus();
   changed();
 }
 
 function addBubble() {
-  if (S.draft.bubbles.length >= MAX_BUBBLES) return;
-  S.draft.bubbles.push('');
-  const i = S.draft.bubbles.length - 1;
+  if (B().length >= MAX_BUBBLES) return;
+  B().push('');
+  const i = B().length - 1;
   lastFocus = i;
   buildBubbles({ enterIndex: i });
   el.bubbles.querySelectorAll('.bubble-input')[i]?.focus();
@@ -194,15 +211,16 @@ function addBubble() {
 }
 
 function removeBubble(i, block) {
-  if (S.draft.bubbles.length <= 1 || block.classList.contains('leave')) return;
+  if (B().length <= 1 || block.classList.contains('leave')) return;
   const done = () => {
-    S.draft.bubbles.splice(i, 1);
-    S.draft.attachments.forEach((a) => {
+    const general = B() === S.draft.bubbles;
+    B().splice(i, 1);
+    if (general) S.draft.attachments.forEach((a) => {
       if (a.bubbleIndex === i) a.bubbleIndex = Math.max(0, i - 1);
       else if (a.bubbleIndex > i) a.bubbleIndex -= 1;
     });
     for (const k of Object.keys(caret)) delete caret[k];
-    lastFocus = Math.min(lastFocus, S.draft.bubbles.length - 1);
+    lastFocus = Math.min(lastFocus, B().length - 1);
     buildBubbles();
     saveDraft();
   };
@@ -216,7 +234,7 @@ function removeBubble(i, block) {
 // ---------- attachments ----------
 function attachmentCard(att) {
   const c = t().compose;
-  const n = S.draft.bubbles.length;
+  const n = B().length;
   const separate = !(att.bubbleIndex >= 0 && att.bubbleIndex < n);
   const kind = mediaKind(att.mime);
   const thumb = kind === 'image'
@@ -263,7 +281,7 @@ async function pickFiles(files) {
         u.progress = p;
         if (p - last >= 5 || p === 100) { last = p; buildUploadProgress(); }
       });
-      S.draft.attachments.push({ uploadId: res.id, name: res.name || file.name, mime: res.mime || file.type, size: res.size ?? file.size, bubbleIndex: Math.min(lastFocus, S.draft.bubbles.length - 1) });
+      S.draft.attachments.push({ uploadId: res.id, name: res.name || file.name, mime: res.mime || file.type, size: res.size ?? file.size, bubbleIndex: Math.min(lastFocus, B().length - 1) });
       saveDraft();
     } catch (e) {
       toast(errText(e), 'red');
@@ -292,13 +310,13 @@ function buildUploadProgress() {
 async function rewrite() {
   const c = t().compose;
   if (aiBusy) return;
-  const message = S.draft.bubbles.join('\n\n').trim();
+  const message = B().join('\n\n').trim();
   if (!message) { toast(c.aiNeedText, 'orange'); return; }
   aiBusy = true; aiError = ''; updateAi();
   try {
     const res = await api('/ai/rewrite', { method: 'POST', body: { message, tone: S.aiTone, maxBubbles: MAX_BUBBLES } });
     const out = (res?.bubbles || []).filter((x) => typeof x === 'string').slice(0, MAX_BUBBLES);
-    if (out.length) { S.draft.bubbles = out; aiBusy = false; buildBubbles({ fade: true }); saveDraft(); }
+    if (out.length) { B().splice(0, Infinity, ...out); aiBusy = false; buildBubbles({ fade: true }); saveDraft(); }
   } catch (e) {
     aiError = errText(e);
   }
@@ -342,7 +360,7 @@ function buildOptions() {
 
 function updateWarning() {
   const c = t().compose;
-  const all = S.draft.bubbles.join(' ');
+  const all = B().join(' ');
   const d = S.settings.defaults || {};
   const empty = [
     all.includes('{Company}') && !d.company?.trim() ? c.companyName : null,
@@ -360,7 +378,7 @@ function updatePreview() {
   const ctx = contact || { nickname: c.sampleName };
   const now = new Date();
   const time = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
-  const b = S.draft.bubbles;
+  const b = B();
   const atts = S.draft.attachments;
   const entries = b.map((text, i) => [text, atts.filter((a) => a.bubbleIndex === i)])
     .concat(atts.filter((a) => !(a.bubbleIndex >= 0 && a.bubbleIndex < b.length)).map((a) => ['', [a]]))
@@ -386,24 +404,31 @@ function updatePreview() {
 
 // ---------- send ----------
 function recipientsCount() { const s = selectedCount(); return s > 0 ? s : S.contacts.length; }
-const hasContent = () => S.draft.bubbles.some((x) => x.trim()) || S.draft.attachments.length > 0;
+const hasContent = () => [S.draft.bubbles, ...(byRel() ? Object.values(S.draft.templates || {}) : [])].some((b) => b.some((x) => x.trim()))
+  || S.draft.attachments.length > 0;
 
 function updateSend() {
   const c = t().compose;
   const n = recipientsCount();
   const ok = n > 0 && hasContent();
-  el.sendLabel.textContent = sending ? c.sending : c.sendTo(n);
+  el.sendLabel.textContent = sending ? c.sending : personalOn() ? t().personal.reviewCount(n) : c.sendTo(n);
   el.send.disabled = !ok || sending;
   el.estimate.textContent = n === 0 ? c.needContacts : !hasContent() ? c.needMessage
-    : c.estimate(c.duration(estimateMinutes(n, S.draft.bubbles.filter((x) => x.trim()).length)));
+    : c.estimate(c.duration(estimateMinutes(n, B().filter((x) => x.trim()).length)));
 }
 
 async function send() {
   if (sending) return;
   if (!anyLinked()) { toast(t().errors.NOT_CONNECTED, 'orange'); emit('go', { tab: 'settings', opts: { link: 'personal' } }); return; }
+  if (personalOn()) {
+    saveDraft.flush();
+    const back = () => render(root);
+    openReview(root, { onBack: back, onSent: () => { back(); setTimeout(() => emit('go', { tab: 'queue' }), 260); } });
+    return;
+  }
   sending = true; updateSend();
   try {
-    await api('/campaign', { method: 'POST', body: { bubbles: S.draft.bubbles, attachments: S.draft.attachments, account: S.draft.account } });
+    await api('/campaign', { method: 'POST', body: S.draft }); // templates ride along so the kept draft keeps them
     replay(el.plane, 'fly');
     toast(t().compose.started, 'green');
     await refreshCampaign();
@@ -414,6 +439,39 @@ async function send() {
     if (e.code === 'NOT_CONNECTED') emit('go', { tab: 'settings', opts: { link: 'personal' } });
   }
   sending = false; updateSend();
+}
+
+// ---------- template per relationship (Pesan personal) ----------
+function recipients() { const sel = S.contacts.filter((x) => x.selected); return sel.length ? sel : S.contacts; }
+function relLabels() {
+  const p = t().personal;
+  const list = recipients();
+  return TABS.map((k) => p.tabCount(p.tabs[k], list.filter((x) => tabFor(S.draft, x.relationship) === k).length));
+}
+
+function buildRel() {
+  const p = t().personal;
+  if (!personalOn()) { el.rel.replaceChildren(); el.rel.hidden = true; return; }
+  el.rel.hidden = false;
+  if (!byRel()) relTab = 'GENERAL';
+  el.relNote = h('p', { class: 'caption pad-left-4' }, p.emptyTab);
+  el.relTabs = byRel() ? segmented(relLabels(), TABS.indexOf(relTab), (i) => {
+    relTab = TABS[i]; lastFocus = 0;
+    for (const k of Object.keys(caret)) delete caret[k];
+    buildBubbles();
+  }, { label: p.byRelTitle, small: true }) : null;
+  el.rel.replaceChildren(
+    h('div', { class: 'card' }, h('div', { class: 'list-row' },
+      h('span', { class: 'row-text' }, h('span', { class: 'row-title' }, p.byRelTitle), h('span', { class: 'caption' }, p.byRelCaption)),
+      toggle(byRel(), (v) => { S.draft.byRelationship = v; saveDraft(); buildRel(); buildBubbles(); }, p.byRelTitle))),
+    el.relTabs, el.relTabs ? el.relNote : null);
+  updateRelCounts();
+}
+
+function updateRelCounts() {
+  if (!el.relTabs) return;
+  relLabels().forEach((text, i) => { el.relTabs.children[i].textContent = text; });
+  el.relNote.hidden = relTab === 'GENERAL' || B().some((x) => x.trim());
 }
 
 function showHelp() {

@@ -1,7 +1,7 @@
 // In-memory fake of the /app/api contract, loaded only with ?mock=1 (dev aid, never used in production).
 // Options: &n=2000 (contact count), &linked=1 (personal account linked), &auto=1 (skip login),
 // &campaign=1 (start with a running campaign), &aifail=1 (AI answers AI_BUSY), &theme=dark|light, &lang=tr,
-// &update=1 (a new version is available), &tab=contacts|queue|settings (open that tab, handy for headless screenshots). Password: demo
+// &update=1 (a new version is available), &personal=1 (Pesan personal per kontak on), &tab=contacts|queue|settings (open that tab, handy for headless screenshots). Password: demo
 import { setTransport, setUploadUrl } from './api.js';
 import { emit } from './store.js';
 
@@ -25,6 +25,7 @@ for (let i = 0; i < (Number(q.get('n')) || 120); i++) {
     id: 'k' + seq++, name, phone: (i % 3 ? '62812' : '90532') + String(1000000 + i * 7919).slice(-7),
     nickname: i % 4 === 0 ? '' : first, company: '', custom1: '',
     tags: i % 5 === 0 ? [TAGS[i % TAGS.length]] : [], selected: i < 8,
+    relationship: ['', 'OLD_FRIEND', 'NETWORK', 'PROSPECT'][i % 4], context: i % 3 === 0 ? '' : 'ketemu di pengajian Ramadan kemarin',
   });
 }
 const sortContacts = () => contacts.sort((a, b) => a.name.localeCompare(b.name));
@@ -33,7 +34,7 @@ sortContacts();
 const settings = {
   language: 'id', theme: 'system', defaultCountry: '62',
   antiBan: { preset: 'OPTIMAL', customMinSec: 30, customMaxSec: 70, typingSim: true, pauseMin: 5, batchSize: 25 },
-  aiTone: 'friendly', defaults: { company: '', custom1: '' },
+  aiTone: 'friendly', defaults: { company: '', custom1: '' }, personalMessages: q.has('personal'),
 };
 if (q.get('theme')) settings.theme = q.get('theme');
 if (q.get('lang')) settings.language = q.get('lang');
@@ -107,7 +108,7 @@ function parseCsv(text) {
     if (!name || phone.length < 8) { skipped++; continue; }
     const ex = contacts.find((c) => c.phone === phone);
     if (ex) { ex.name = name; updated++; continue; }
-    contacts.push({ id: 'k' + seq++, name, phone, nickname: name.split(' ')[0], company: '', custom1: '', tags: [], selected: false });
+    contacts.push({ id: 'k' + seq++, name, phone, nickname: name.split(' ')[0], company: '', custom1: '', tags: [], relationship: '', context: '', selected: false });
     added++;
   }
   sortContacts();
@@ -150,7 +151,8 @@ async function handle(method, fullPath, body, type, onProgress) {
     }
     case 'GET /contacts':
       if (seg[1] === 'export') {
-        return ok(['name,phone,nickname,company,custom1,tags', ...contacts.map((c) => [c.name, c.phone, c.nickname, c.company, c.custom1, c.tags.join(';')].join(','))].join('\n'));
+        const REL = { OLD_FRIEND: 'Kenalan lama', NETWORK: 'Relasi', PROSPECT: 'Calon pelanggan' };
+        return ok(['name,phone,nickname,company,custom1,tags,Konteks,Hubungan', ...contacts.map((c) => [c.name, c.phone, c.nickname, c.company, c.custom1, c.tags.join(';'), c.context || '', REL[c.relationship] || ''].join(','))].join('\n'));
       }
       return ok(structuredClone(contacts));
     case 'POST /contacts':
@@ -164,7 +166,7 @@ async function handle(method, fullPath, body, type, onProgress) {
         }
         return ok({ count });
       } else {
-        const c = { id: 'k' + seq++, name: body.name, phone: body.phone, nickname: body.nickname || body.name.split(' ')[0], company: '', custom1: '', tags: [], selected: false };
+        const c = { id: 'k' + seq++, name: body.name, phone: body.phone, nickname: body.nickname || body.name.split(' ')[0], company: '', custom1: '', tags: [], relationship: '', context: '', selected: false };
         contacts.push(c); sortContacts();
         return ok(c);
       }
@@ -198,10 +200,13 @@ async function handle(method, fullPath, body, type, onProgress) {
     case 'POST /campaign': {
       if (!seg[1]) {
         if (camp && ['running', 'paused', 'cooling'].includes(camp.state)) return fail(409, 'CAMPAIGN_RUNNING');
-        if (!body.bubbles.some((b) => b.trim()) && !body.attachments.length) return fail(400, 'EMPTY_MESSAGE');
+        if (body.recipients) { // reviewed campaign: [{ contactId, bubbles }]
+          if (!Array.isArray(body.recipients) || body.recipients.some((r) => !Array.isArray(r?.bubbles))) return fail(400, 'BAD_RECIPIENTS');
+        } else if (!body.bubbles.some((b) => b.trim()) && !body.attachments.length) return fail(400, 'EMPTY_MESSAGE');
         if (!accounts.some((a) => a.status === 'CONNECTED')) return fail(400, 'NOT_CONNECTED');
         const sel = contacts.filter((c) => c.selected);
-        const list = sel.length ? sel : contacts;
+        const list = body.recipients ? body.recipients.map((r) => contacts.find((c) => c.id === r.contactId)).filter(Boolean) : sel.length ? sel : contacts;
+        draft = structuredClone({ ...body, recipients: undefined });
         if (!list.length) return fail(400, 'NO_CONTACTS');
         startCampaign(list, body.account);
         return ok({ id: camp.id });

@@ -42,17 +42,19 @@ Two fixed node ids on this server: `personal` and `business`.
 ## Contacts
 
 Stored in `DATA_DIR/contacts.json`. Contact shape:
-`{ id, name, phone, nickname, company, custom1, tags: [string], selected: bool }`
+`{ id, name, phone, nickname, company, custom1, tags: [string], relationship, context, selected: bool }`
+
+`relationship` ∈ `"" | OLD_FRIEND | NETWORK | PROSPECT` (shown as Kenalan lama / Relasi / Calon pelanggan), `context` free text ≤ 1000 chars. Both default to `""` (older stored contacts get `""` on load).
 `phone` is normalised digits with country code (e.g. `628123456789`). Duplicates are merged by phone; an import never overwrites a nickname or tags the user set.
 
 - `GET /app/api/contacts` → `[Contact]` sorted by name.
 - `POST /app/api/contacts/import` (body `text/csv` or a vCard `.vcf` file, detected from `BEGIN:VCARD`, ≤ 2 MB) → `{ added, updated, skipped }`.
   Accepts: our own export (`name,phone,nickname,company,custom1,tags` with tags `;`-separated), and Google Contacts CSV (`First Name`/`Last Name` or `Name`, plus `Phone 1 - Value`, `Phone 2 - Value`…; ` ::: ` separates several numbers in one cell, take the first mobile-looking one). Header matching is case-insensitive. New contacts get a nickname guessed from the first word of the name (skip if it looks like a number or title like dr./pak/bu/bapak/ibu/mas/mbak → use the next word).
 - `POST /app/api/contacts` `{ name, phone, nickname? }` → `Contact` (manual add).
-- `PATCH /app/api/contacts/:id` `{ nickname?, company?, custom1?, tags?, selected? }` → `Contact`.
+- `PATCH /app/api/contacts/:id` `{ nickname?, company?, custom1?, tags?, selected?, relationship?, context? }` → `Contact`. `relationship` takes a code or a label (ID/TR, any case) or `""`; anything else → `400 { code: "BAD_RELATIONSHIP" }`.
 - `POST /app/api/contacts/select` `{ selected: bool, ids?: [id], tag?: string }` → `{ count }`. No ids and no tag = all contacts.
 - `DELETE /app/api/contacts/:id` → `{ ok }`; `DELETE /app/api/contacts` → removes all.
-- `GET /app/api/contacts/export` → `text/csv` in our own format.
+- `GET /app/api/contacts/export` → `text/csv` in our own format: `name, phone, nickname, company, custom1, tags, Konteks, Hubungan` (Hubungan as the Indonesian label). Import reads `Konteks`/`context`/`Bağlam` and `Hubungan`/`relationship`/`İlişki`, accepting codes, Indonesian or Turkish labels.
 
 ## Uploads (attachments)
 
@@ -65,7 +67,7 @@ Files in `DATA_DIR/uploads/`.
 ## AI rewrite
 
 - `POST /app/api/ai/rewrite` `{ message, tone, maxBubbles }` → `{ bubbles: [string] }`.
-  `tone` ∈ `friendly | heartfelt | casual | polite | shorter | max_variance`. Server forwards to `AI_URL` (body `{ message, tone, maxBubbles }`), then rejects output that loses a `{Nickname}`/`{Company}`/`{Custom_1}` present in the draft, invents another `{Word}`, or has nested/unbalanced braces → `502 { code: "AI_INVALID" }`. Worker down → `503 { code: "AI_BUSY" }`.
+  `tone` ∈ `friendly | heartfelt | casual | polite | shorter | max_variance`. Server forwards to `AI_URL` (body `{ message, tone, maxBubbles }`), then rejects output that loses a `{Nickname}`/`{Company}`/`{Custom_1}`/`{Konteks}` present in the draft, invents another `{Word}`, or has nested/unbalanced braces → `502 { code: "AI_INVALID" }`. Worker down → `503 { code: "AI_BUSY" }`.
 
 ## Settings and draft
 
@@ -79,19 +81,22 @@ Files in `DATA_DIR/uploads/`.
     "defaultCountry": "62",        // "62" | "90"
     "antiBan": { "preset": "OPTIMAL", "customMinSec": 30, "customMaxSec": 70, "typingSim": true, "pauseMin": 5, "batchSize": 25 },
     "aiTone": "friendly",
-    "defaults": { "company": "", "custom1": "" }
+    "defaults": { "company": "", "custom1": "" },
+    "personalMessages": false      // "Pesan personal per kontak": context per contact, templates per relationship, review per person
   }
   ```
   Presets (seconds between contacts): `CONSERVATIVE` 35–75, `OPTIMAL` 25–65, `TURBO` 15–30, `CUSTOM` customMin–customMax clamped to 10–300 with max ≥ min + 5.
 - `GET /app/api/draft` / `PUT /app/api/draft` →
-  `{ bubbles: [string] (1–5), attachments: [{ uploadId, name, mime, size, bubbleIndex }], account: "personal"|"business"|"dual" }`
+  `{ bubbles: [string] (1–5), attachments: [{ uploadId, name, mime, size, bubbleIndex }], account: "personal"|"business"|"dual", byRelationship: bool, templates: { OLD_FRIEND?, NETWORK?, PROSPECT?: [string] (1–5) } }`
+  `templates` are the per-relationship tabs (attachments shared); a contact with no relationship, or whose tab is empty, gets `bubbles` (Umum). The browser picks the tab; the server only stores them.
   `bubbleIndex` 0-based; `-1` = send separately after the last bubble. When a campaign starts, the draft is kept as "last sent" so the composer reopens with it.
 
 ## Campaign (server-side queue)
 
 Only one campaign at a time. State kept in memory and mirrored to `DATA_DIR/campaign.json` after every change (a restart shows the last state but does not resume sending).
 
-- `POST /app/api/campaign` `{ bubbles, attachments, account, contactIds? }` → `{ id }`.
+- `POST /app/api/campaign` `{ bubbles, attachments, account, contactIds?, recipients? }` → `{ id }`.
+  `recipients` (from "Tinjau per orang") = `[{ contactId, bubbles: [string] (1–5, ≤ 4096 chars each) }]`, at most 10 000, the final text per person with spintax and variables already resolved. When present it replaces `contactIds`/selection: the queue holds exactly these people in this order and sends this text as is (unknown or repeated ids are dropped). Malformed → `400 { code: "BAD_RECIPIENTS" }`; every text empty and no attachment → `EMPTY_MESSAGE`. This request may be up to 10 MB.
   `contactIds` omitted = selected contacts, or all contacts when none are selected. Empty text and no attachment → `400 { code: "EMPTY_MESSAGE" }`. No contacts → `400 { code: "NO_CONTACTS" }`. One already running/paused → `409 { code: "CAMPAIGN_RUNNING" }`. No account linked → `400 { code: "NOT_CONNECTED" }`.
 - `GET /app/api/campaign` →
   ```json
@@ -112,7 +117,7 @@ Only one campaign at a time. State kept in memory and mirrored to `DATA_DIR/camp
 
 Per contact, in order:
 1. Wait a random delay before every contact except the first: average of two uniform draws in the preset range (seconds). Every `batchSize` processed contacts, cool down `pauseMin` minutes (`state: "cooling"`).
-2. Render text per contact: spintax `{a|b|c}` picks one option at random; `{Nickname}` → contact nickname, else `Kak` (id) / `efendim` (tr); `{Company}`/`{Custom_1}` → contact value, else `defaults.company`/`defaults.custom1`, else empty.
+2. Render text per contact: spintax `{a|b|c}` picks one option at random; `{Nickname}` → contact nickname, else `Kak` (id) / `efendim` (tr); `{Company}`/`{Custom_1}` → contact value, else `defaults.company`/`defaults.custom1`, else empty. `{Konteks}` → contact context, else empty. A reviewed campaign (`recipients`) skips this step: its text was rendered and locked in the browser.
 3. Steps: each bubble is one step; attachments placed on bubble i go with that step (bubble text becomes the caption of the first attachment, further attachments of that bubble follow without caption); attachments with `bubbleIndex` past the last bubble or `-1` are sent alone after the last bubble. Empty bubbles are skipped.
 4. If `typingSim`, send "composing" presence before each step and wait 3–6 s between steps of the same contact (also before the first step: 3–6 s typing).
 5. Account: `personal`/`business` as chosen; `dual` alternates per contact and falls back to the other account when the chosen one is not linked.
@@ -123,11 +128,11 @@ Per contact, in order:
 
 Details the contract above left open, decided in `webapp.js` / `lib/*.js`:
 
-- **Extra error codes**: `INVALID_PHONE` (pair, manual add), `UNKNOWN_ACCOUNT` (404, id not `personal`/`business`), `PAIR_FAILED` (500), `UPLOAD_MISSING` (400, campaign start with an attachment whose upload is gone), `EMPTY_FILE` (400, empty import/upload body), `NO_CAMPAIGN` (404, pause/resume/stop/retry with no campaign), `NOT_FOUND` (404, unknown contact/upload/route), `BAD_JSON` (400), `BODY_TOO_LARGE` (413, JSON bodies are capped at 256 KB), `SERVER_ERROR` (500).
+- **Extra error codes**: `INVALID_PHONE` (pair, manual add), `UNKNOWN_ACCOUNT` (404, id not `personal`/`business`), `PAIR_FAILED` (500), `UPLOAD_MISSING` (400, campaign start with an attachment whose upload is gone), `EMPTY_FILE` (400, empty import/upload body), `NO_CAMPAIGN` (404, pause/resume/stop/retry with no campaign), `NOT_FOUND` (404, unknown contact/upload/route), `BAD_JSON` (400), `BODY_TOO_LARGE` (413, JSON bodies are capped at 256 KB, 10 MB for `POST /campaign`), `SERVER_ERROR` (500).
 - **Login limit**: after 5 wrong passwords from one IP within a minute, every login from that IP gets 429 (even the right password) until the minute passes.
 - **Account status**: `PAIRING` = a socket is open for this id but not registered yet (pairing code requested). `phone` falls back to the number in the saved credentials when the socket is idle.
 - **Phones**: `00` international prefix is stripped like `+`; more than 15 digits is rejected too.
-- **Import**: `skipped` = rows without a valid phone **plus** rows that matched an existing contact and changed nothing. An existing contact only gets blanks filled (name when it was just the phone, nickname, company, custom1) and new tags added. Also accepted: a `;`-separated file (detected from the header line), Google `Nickname` and `Organization Name` (→ `company`), and some header aliases (`nama`, `telepon`, `mobile`, `whatsapp`, …). Mobile-looking = label contains Mobile/Cell/Ponsel/HP/Cep, or the number starts with `628`/`905`.
+- **Import**: `skipped` = rows without a valid phone **plus** rows that matched an existing contact and changed nothing. An existing contact only gets blanks filled (name when it was just the phone, nickname, company, custom1, context, relationship) and new tags added. Also accepted: a `;`-separated file (detected from the header line), Google `Nickname` and `Organization Name` (→ `company`), and some header aliases (`nama`, `telepon`, `mobile`, `whatsapp`, …). Mobile-looking = label contains Mobile/Cell/Ponsel/HP/Cep, or the number starts with `628`/`905`.
 - **Manual add** with a phone that already exists merges (fills a blank nickname/name) and returns the existing contact with 200.
 - **Export** starts with a UTF-8 BOM so Excel shows non-ASCII names correctly.
 - **Uploads** are served with `Content-Security-Policy: sandbox` and `nosniff`; anything not image/video/audio/PDF is sent as `attachment`.

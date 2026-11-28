@@ -19,6 +19,7 @@ const SESSION_MS = 30 * 24 * 3600 * 1000;
 const ACTIVE = ['running', 'paused', 'cooling'];
 const UPLOAD_ID = /^[a-f0-9]{32}$/;
 const MAX_FAILS = 5;
+const RELATIONSHIPS = ['OLD_FRIEND', 'NETWORK', 'PROSPECT'];
 
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const str = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : '');
@@ -44,7 +45,8 @@ function mount(app, gw) {
         defaultCountry: process.env.DEFAULT_COUNTRY === '90' ? '90' : '62',
         antiBan: M.normalizeAntiBan({}),
         aiTone: 'friendly',
-        defaults: { company: '', custom1: '' }
+        defaults: { company: '', custom1: '' },
+        personalMessages: false
     };
     const sanitizeSettings = s => ({
         language: s.language === 'tr' ? 'tr' : 'id',
@@ -52,10 +54,12 @@ function mount(app, gw) {
         defaultCountry: ['62', '90'].includes(String(s.defaultCountry)) ? String(s.defaultCountry) : DEFAULT_SETTINGS.defaultCountry,
         antiBan: M.normalizeAntiBan(isObj(s.antiBan) ? s.antiBan : {}),
         aiTone: TONES.includes(s.aiTone) ? s.aiTone : 'friendly',
-        defaults: { company: str(s.defaults?.company), custom1: str(s.defaults?.custom1) }
+        defaults: { company: str(s.defaults?.company), custom1: str(s.defaults?.custom1) },
+        personalMessages: s.personalMessages === true
     });
+    const cleanBubbles = list => (Array.isArray(list) ? list : []).slice(0, 5).map(b => str(b, 4096));
     const sanitizeDraft = d => {
-        const bubbles = (Array.isArray(d.bubbles) ? d.bubbles : []).slice(0, 5).map(b => str(b, 4096));
+        const bubbles = cleanBubbles(d.bubbles);
         const attachments = (Array.isArray(d.attachments) ? d.attachments : []).slice(0, 20)
             .filter(a => isObj(a) && UPLOAD_ID.test(a.uploadId))
             .map(a => ({
@@ -66,11 +70,15 @@ function mount(app, gw) {
                 bubbleIndex: Number.isInteger(a.bubbleIndex) && a.bubbleIndex >= -1 ? a.bubbleIndex : 0
             }));
         const account = ['personal', 'business', 'dual'].includes(d.account) ? d.account : 'personal';
-        return { bubbles: bubbles.length ? bubbles : [''], attachments, account };
+        // Per-relationship texts (Pesan personal); attachments stay shared
+        const templates = {};
+        for (const k of RELATIONSHIPS) if (Array.isArray(d.templates?.[k])) templates[k] = cleanBubbles(d.templates[k]);
+        return { bubbles: bubbles.length ? bubbles : [''], attachments, account, byRelationship: d.byRelationship === true, templates };
     };
 
     let settings = sanitizeSettings({ ...DEFAULT_SETTINGS, ...db.read('settings.json', {}) });
     let contacts = db.read('contacts.json', []);
+    contacts.forEach(c => { c.relationship = c.relationship || ''; c.context = c.context || ''; }); // fields added later
     let draft = sanitizeDraft(db.read('draft.json', {}));
     let campaign = db.read('campaign.json', null);
     let rt = null; // runtime of the active campaign: { paused, stopped, wake, onResume }
@@ -107,7 +115,9 @@ function mount(app, gw) {
     // ---------- router ----------
     const api = express.Router();
     const json = express.json({ limit: '256kb' });
-    api.use((req, res, next) => (req.path === '/uploads' || req.path === '/contacts/import' ? next() : json(req, res, next)));
+    const bigJson = express.json({ limit: '10mb' }); // a reviewed campaign carries every recipient's final text
+    api.use((req, res, next) => (req.path === '/uploads' || req.path === '/contacts/import' ? next()
+        : req.path === '/campaign' && req.method === 'POST' ? bigJson(req, res, next) : json(req, res, next)));
 
     api.post('/login', (req, res) => {
         const now = Date.now();
@@ -264,6 +274,12 @@ function mount(app, gw) {
         const b = req.body || {};
         const c = req.contact;
         for (const k of ['nickname', 'company', 'custom1']) if (typeof b[k] === 'string') c[k] = str(b[k]).trim();
+        if (typeof b.context === 'string') c.context = str(b.context, 1000).trim();
+        if (b.relationship !== undefined) {
+            const rel = C.parseRelationship(b.relationship);
+            if (rel === null) return fail(res, 400, 'BAD_RELATIONSHIP');
+            c.relationship = rel;
+        }
         if (Array.isArray(b.tags)) c.tags = [...new Set(b.tags.map(t => str(t, 50).trim()).filter(Boolean))].slice(0, 50);
         if (typeof b.selected === 'boolean') c.selected = b.selected;
         saveContacts();
@@ -392,12 +408,20 @@ function mount(app, gw) {
     api.post('/campaign', (req, res) => {
         if (campaign && ACTIVE.includes(campaign.state)) return fail(res, 409, 'CAMPAIGN_RUNNING');
         const spec = sanitizeDraft(isObj(req.body) ? req.body : {});
-        if (spec.bubbles.every(b => !b.trim()) && spec.attachments.length === 0) return fail(res, 400, 'EMPTY_MESSAGE');
+        if (req.body?.recipients === undefined && spec.bubbles.every(b => !b.trim()) && spec.attachments.length === 0) return fail(res, 400, 'EMPTY_MESSAGE');
         if (spec.attachments.some(a => !readMeta(a.uploadId))) return fail(res, 400, 'UPLOAD_MISSING');
         const ids = req.body?.contactIds;
         const all = sortedContacts();
         const selected = all.filter(c => c.selected);
-        const targets = Array.isArray(ids) ? all.filter(c => ids.includes(c.id)) : (selected.length ? selected : all);
+        let targets = Array.isArray(ids) ? all.filter(c => ids.includes(c.id)) : (selected.length ? selected : all);
+        // "Tinjau per orang": the reviewed final text per person, sent exactly as reviewed
+        let locked = null;
+        if (req.body?.recipients !== undefined) {
+            locked = M.sanitizeRecipients(req.body.recipients, new Set(contacts.map(c => c.id)));
+            if (!locked) return fail(res, 400, 'BAD_RECIPIENTS');
+            targets = [...locked.keys()].map(id => contacts.find(c => c.id === id));
+            if (targets.length && spec.attachments.length === 0 && [...locked.values()].every(b => b.every(x => !x.trim()))) return fail(res, 400, 'EMPTY_MESSAGE');
+        }
         if (targets.length === 0) return fail(res, 400, 'NO_CONTACTS');
         const usable = spec.account === 'dual' ? ACCOUNTS.some(linked) : linked(spec.account);
         if (!usable) return fail(res, 400, 'NOT_CONNECTED');
@@ -416,7 +440,7 @@ function mount(app, gw) {
                 status: 'pending', error: null, sentAt: null,
                 account: spec.account === 'dual' ? ACCOUNTS[idx % 2] : spec.account
             })),
-            spec
+            spec: locked ? { ...spec, locked: Object.fromEntries(targets.map((c, idx) => [`i_${idx}`, locked.get(c.id)])) } : spec
         };
         persist();
         startRun();
@@ -589,7 +613,8 @@ function mount(app, gw) {
                 company: contact.company || settings.defaults.company,
                 custom1: contact.custom1 || settings.defaults.custom1
             };
-            const bubbles = c.spec.bubbles.map(b => M.renderText(b, vars, settings.language));
+            const bubbles = c.spec.locked ? c.spec.locked[item.id] || []
+                : c.spec.bubbles.map(b => M.renderText(b, { ...vars, context: contact.context }, settings.language));
             const steps = M.buildSendSteps(bubbles, c.spec.attachments);
             if (steps.length === 0) { finish('failed', 'EMPTY_MESSAGE'); continue; }
 

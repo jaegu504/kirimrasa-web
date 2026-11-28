@@ -6,7 +6,7 @@ export const S = {
   settings: null,
   accounts: [],
   contacts: [],
-  draft: { bubbles: [''], attachments: [], account: 'personal' },
+  draft: { bubbles: [''], attachments: [], account: 'personal', byRelationship: false, templates: {} },
   campaign: null,
   update: null, // { available, behind, dashboardUrl }
   tab: 'compose',
@@ -58,7 +58,8 @@ export function interpolate(text, contact) {
   return text
     .replaceAll('{Nickname}', nick)
     .replaceAll('{Company}', contact?.company || d.company || '')
-    .replaceAll('{Custom_1}', contact?.custom1 || d.custom1 || '');
+    .replaceAll('{Custom_1}', contact?.custom1 || d.custom1 || '')
+    .replaceAll('{Konteks}', contact?.context || '');
 }
 
 /** Digits only; a leading 0 becomes the default country code (same as the server rule). */

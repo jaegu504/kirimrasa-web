@@ -1,9 +1,10 @@
 // "Kontak" tab — mirrors ui/screens/contacts/ContactManagerScreen.kt, with CSV import instead of phone-book sync.
 // The list renders in chunks as you scroll and uses one delegated listener, so 2000+ contacts stay smooth.
 import { api, errText } from '../api.js';
-import { h, icon, pill, iconButton, largeTitle, toast, openDialog, rollText, replay, debounce, fill } from '../dom.js';
+import { h, icon, pill, iconButton, largeTitle, toast, openDialog, rollText, replay, debounce, fill, toggle } from '../dom.js';
 import { t } from '../i18n.js';
-import { S, emit, selectedCount, initials, smartNickname, normalizePhone } from '../store.js';
+import { S, on, emit, selectedCount, initials, smartNickname, normalizePhone } from '../store.js';
+import { RELS } from '../personal.js';
 import { refreshContacts } from '../actions.js';
 
 const CHUNK = 100;
@@ -26,6 +27,9 @@ const hash = (s) => { let x = 0; for (const ch of String(s)) x = (x * 31 + ch.co
 const tagColor = (name) => TAG_COLORS[hash(name) % TAG_COLORS.length];
 const byId = (id) => S.contacts.find((c) => String(c.id) === String(id));
 const displayName = (c) => (c.name || '').replace(/\(.*?\)/g, '').trim() || c.phone;
+const personalOn = () => S.settings?.personalMessages === true;
+
+on('settings', (p) => { if (root && 'personalMessages' in p) render(root); });
 
 function tagNames() {
   const set = new Set(t().contacts.defaultTags);
@@ -56,6 +60,7 @@ export function render(container) {
   el.bar = h('div', { class: 'selection-bar', hidden: true },
     el.barCount,
     h('button', { type: 'button', class: 'bar-btn ghost press', onclick: batchLabel }, c.giveLabel),
+    personalOn() ? h('button', { type: 'button', class: 'bar-btn ghost press', onclick: fillContext }, t().personal.fillContext) : null,
     h('button', { type: 'button', class: 'bar-btn press', onclick: () => emit('go', { tab: 'compose' }) }, c.use));
 
   const help = h('div', { class: 'card help-card' },
@@ -206,7 +211,22 @@ function editor(c) {
       }, h('i', { class: 'dot', style: { background: `var(--${tagColor(g)})` } }), g))),
       h('div', { class: 'inline-form' },
         h('input', { class: 'field tag-input', type: 'text', placeholder: T.typeNewLabel, 'aria-label': T.typeNewLabel, maxlength: 30 }),
-        h('button', { type: 'button', class: 'pill tone-blue press', dataset: { act: 'addtag' } }, T.add))) : null);
+        h('button', { type: 'button', class: 'pill tone-blue press', dataset: { act: 'addtag' } }, T.add))) : null,
+    personalOn() ? personalFields(c) : null);
+}
+
+/** Relationship chips + context field (Pesan personal per kontak). Clicks/typing go through the list's delegated listeners. */
+function personalFields(c) {
+  const p = t().personal;
+  const ctx = h('textarea', { class: 'field ctx-input', rows: 2, placeholder: p.contextHint, 'aria-label': p.contextLabel, maxlength: 1000 });
+  ctx.value = c.context || '';
+  return h('div', { class: 'stack-8' },
+    h('span', { class: 'caption strong' }, p.relLabel),
+    h('div', { class: 'chips', role: 'group', 'aria-label': p.relLabel }, RELS.map((r) => h('button', {
+      type: 'button', class: 'chip small press', dataset: { act: 'rel', rel: r }, 'aria-pressed': String(c.relationship === r),
+    }, p.rel[r]))),
+    h('span', { class: 'caption strong' }, p.contextLabel),
+    ctx);
 }
 
 function patchRow(c) {
@@ -254,6 +274,11 @@ function onListClick(e) {
     c.tags = tags;
     patchRow(c);
     patch(c, { tags });
+  } else if (act === 'rel') {
+    c.relationship = c.relationship === btn.dataset.rel ? '' : btn.dataset.rel;
+    patchRow(c);
+    patch(c, { relationship: c.relationship });
+    emit('contacts');
   } else if (act === 'addtag') {
     addTagFromInput(rowEl.querySelector('.tag-input'));
   } else if (act === 'delete') {
@@ -286,6 +311,14 @@ function addTagFromInput(input) {
 }
 
 function onListInput(e) {
+  if (e.target.matches('.ctx-input')) {
+    const c = byId(e.target.closest('.contact-row').dataset.id);
+    if (!c) return;
+    c.context = e.target.value;
+    clearTimeout(nickTimers.get('ctx' + c.id));
+    nickTimers.set('ctx' + c.id, setTimeout(() => { patch(c, { context: c.context }); emit('contacts'); }, 400));
+    return;
+  }
   if (!e.target.matches('.nick-input')) return;
   const rowEl = e.target.closest('.contact-row');
   const c = byId(rowEl.dataset.id);
@@ -423,5 +456,62 @@ function batchLabel() {
         h('i', { class: 'dot', style: { background: `var(--${tagColor(g)})` } }), g))),
       input),
     actions: [{ label: t().cancel }, { label: T.giveLabel, kind: 'primary', onClick: () => apply(input.value) }],
+  });
+}
+
+/** "Isi konteks": one card per selected contact with relationship chips and a context field. */
+function fillContext() {
+  const p = t().personal;
+  const T = t().contacts;
+  const all = S.contacts.filter((c) => c.selected);
+  let onlyEmpty = false;
+  let queue = all;
+  let i = 0;
+  let rel = '';
+  const body = h('div', { class: 'stack-10' });
+  const ctx = h('textarea', { class: 'field', rows: 3, placeholder: p.contextHint, 'aria-label': p.contextLabel, maxlength: 1000 });
+  const draw = () => {
+    const c = queue[i];
+    const switchRow = h('div', { class: 'row-line' }, h('span', { class: 'row-text' }, p.onlyEmpty),
+      toggle(onlyEmpty, (v) => { onlyEmpty = v; queue = v ? all.filter((x) => !(x.context || '').trim()) : all; i = 0; draw(); }, p.onlyEmpty));
+    if (!c) {
+      fill(body, switchRow, h('p', { class: 'muted' }, queue.length ? p.allDone : p.noneEmpty));
+      return;
+    }
+    rel = c.relationship || '';
+    ctx.value = c.context || '';
+    const chips = h('div', { class: 'chips', role: 'group', 'aria-label': p.relLabel }, RELS.map((r) => h('button', {
+      type: 'button', class: 'chip small press', 'aria-pressed': String(rel === r),
+      onclick: () => { rel = rel === r ? '' : r; [...chips.children].forEach((b, k) => b.setAttribute('aria-pressed', String(rel === RELS[k]))); },
+    }, p.rel[r])));
+    fill(body,
+      switchRow,
+      h('p', { class: 'caption strong', role: 'status' }, `${i + 1} / ${queue.length}`),
+      h('div', { class: 'card pad-16 stack-8' },
+        h('strong', null, displayName(c)),
+        h('span', { class: 'caption' }, '+' + c.phone),
+        h('span', { class: 'caption' }, c.nickname ? T.calledAs(c.nickname) : T.noNickname)),
+      h('span', { class: 'caption strong' }, p.relLabel), chips,
+      h('label', { class: 'stack-6' }, h('span', { class: 'caption strong' }, p.contextLabel), ctx));
+    ctx.focus();
+  };
+  const step = async (save) => {
+    const c = queue[i];
+    if (!c) return; // nothing left: the button closes the card
+    if (save) {
+      Object.assign(c, { context: ctx.value.trim(), relationship: rel });
+      await patch(c, { context: c.context, relationship: rel });
+      patchRow(c);
+      emit('contacts');
+    }
+    i++;
+    draw();
+    return false;
+  };
+  draw();
+  openDialog({
+    title: p.fillContext,
+    body,
+    actions: [{ label: p.finish }, { label: p.skip, onClick: () => step(false) }, { label: p.saveNext, kind: 'primary', onClick: () => step(true) }],
   });
 }

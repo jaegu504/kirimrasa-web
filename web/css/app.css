@@ -431,3 +431,7 @@ textarea.field { resize: vertical; line-height: 24px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+
+/* Pesan personal: review cards and the blank-context marker */
+.chat-body.compact { min-height: 0; border-radius: 14px; }
+.empty-ctx { padding: 0 4px; border-radius: 5px; font-weight: 600; }

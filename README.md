@@ -13,6 +13,7 @@ Kirim satu pesan WhatsApp yang terasa personal ke banyak kontakmu sendiri — da
 - AI rewrite in six styles (friendly, heartfelt, casual, polite, shorter, more variation) that keeps your language and greetings
 - Photos, videos and documents placed on a chosen bubble (max 16 MB each)
 - Contacts from CSV (including a Google Contacts export) or vCard (.vcf), nicknames and labels
+- Optional "Pesan personal per kontak" (Settings): a relationship and a `{Konteks}` note per contact, a template per relationship, and a per-person review where every final message is locked before sending
 - A sending queue that runs on the server: random delays, typing simulation, automatic breaks, pause/stop, retry failed
 - Indonesian and Turkish, light and dark, works on phone and laptop
 
