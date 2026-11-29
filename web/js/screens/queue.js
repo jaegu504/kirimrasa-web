@@ -6,7 +6,7 @@ import { S, on, campaignActive } from '../store.js';
 import { refreshCampaign } from '../actions.js';
 
 const C = 2 * Math.PI * 77; // ring circumference
-const FILTERS = ['all', 'active', 'sent', 'pending', 'failed'];
+const FILTERS = ['all', 'active', 'sent', 'replied', 'pending', 'failed'];
 let root, el = {};
 let filter = 'all';
 let limit = 150;
@@ -73,7 +73,7 @@ function update(initial = false) {
   el.note.hidden = !campaignActive(camp);
   if (!has) return;
   const q = t().queue;
-  const { sent = 0, total = 0, failed = 0 } = camp;
+  const { sent = 0, total = 0, failed = 0, skipped = 0, read = 0, replied = 0, optedOut = 0 } = camp;
   const p = total ? Math.min(1, sent / total) : 0;
   el.ringSvg.querySelectorAll('.ring-arc').forEach((a) => { a.style.strokeDashoffset = C * (1 - p); a.style.opacity = p > 0 ? '' : '0'; });
   rollText(el.num, sent);
@@ -84,7 +84,7 @@ function update(initial = false) {
   el.doneCheck.hidden = !done;
   if (done && lastState !== 'done' && !initial) replay(el.doneCheck, 'pop-big');
   lastState = camp.state;
-  rollText(el.summary, q.summary(sent, failed, Math.max(0, total - sent - failed)));
+  rollText(el.summary, q.summary(sent, failed + skipped, Math.max(0, total - sent - failed - skipped)) + (read || replied ? q.tracking(read, replied, optedOut) : ''));
   updatePhase();
   renderControls();
   renderList();
@@ -151,36 +151,46 @@ function renderControls() {
 // ---------- recipients ----------
 function matches(it) {
   switch (filter) {
-    case 'active': return it.status === 'typing';
+    case 'active': return it.status === 'sending' || it.status === 'typing';
     case 'sent': return it.status === 'sent';
+    case 'replied': return !!it.repliedAt;
     case 'pending': return it.status === 'pending';
-    case 'failed': return it.status === 'failed';
+    case 'failed': return it.status === 'failed' || it.status === 'skipped';
     default: return true;
   }
 }
 
-function rowSig(it, running) { return [it.status, it.error, it.sentAt, running].join('|'); }
+function rowSig(it, running) { return [it.status, it.error, it.sentAt, it.readAt, it.repliedAt, it.optOut, running].join('|'); }
 
 function rowContent(it, running) {
   const q = t().queue;
-  const status = it.status === 'typing' && !running ? 'pending' : it.status;
+  const sending = it.status === 'sending' || it.status === 'typing'; // "typing" in campaigns saved before 1.x
+  const status = sending ? (running ? 'sending' : 'pending') : it.status;
+  const time = (ms) => new Date(ms).toLocaleTimeString(t().locale, { hour: '2-digit', minute: '2-digit' });
   let circle, sub, subCls = 'caption';
-  if (status === 'sent') {
+  if (status === 'sent' && it.reply) {
+    circle = h('span', { class: 'st-circle tone-purple' }, icon('check', 18));
+    sub = q.rowReplied(it.reply.text); subCls += ' ellipsis';
+  } else if (status === 'sent') {
     circle = h('span', { class: 'st-circle tone-green' }, icon('check', 18));
     const d = it.sentAt ? new Date(it.sentAt) : null;
-    sub = d && !isNaN(d) ? q.rowSent(d.toLocaleTimeString(t().locale, { hour: '2-digit', minute: '2-digit' })) : q.rowSentNoTime;
+    sub = it.readAt ? q.rowRead(time(it.readAt)) : d && !isNaN(d) ? q.rowSent(time(d)) : q.rowSentNoTime;
+  } else if (status === 'skipped') {
+    circle = h('span', { class: 'st-circle tone-fill' }, icon('bang', 18));
+    sub = q.rowSkipped(it.error ? (t().errors[it.error] || it.error) : '');
   } else if (status === 'failed') {
     circle = h('span', { class: 'st-circle tone-red' }, icon('bang', 18));
     sub = q.rowFailed(it.error ? (t().errors[it.error] || it.error) : '');
     subCls += ' c-red-text';
-  } else if (status === 'typing') {
+  } else if (status === 'sending') {
     circle = h('span', { class: 'st-circle tone-blue typing-dots' }, h('i'), h('i'), h('i'));
     sub = q.rowTyping; subCls += ' c-blue-text';
   } else {
     circle = h('span', { class: 'st-circle tone-fill' }, icon('clock', 18));
     sub = q.rowWaiting;
   }
-  return [circle, h('span', { class: 'row-text' }, h('strong', { class: 'ellipsis' }, it.name || '+' + it.phone), h('span', { class: subCls }, sub))];
+  return [circle, h('span', { class: 'row-text' }, h('strong', { class: 'ellipsis' }, it.name || '+' + it.phone), h('span', { class: subCls }, sub)),
+    it.optOut ? h('span', { class: 'pill tone-red' }, q.optOut) : null].filter(Boolean);
 }
 
 function renderList(reset = false) {

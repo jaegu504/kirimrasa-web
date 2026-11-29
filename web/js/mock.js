@@ -67,15 +67,31 @@ function nextContact() {
   cooled = false;
   Object.assign(camp, { phase: 'waiting', current: null });
   schedule(() => {
-    it.status = 'typing';
+    it.status = 'sending';
     Object.assign(camp, { phase: 'typing', current: it.name });
     schedule(() => {
       if (it.phone.endsWith('3')) Object.assign(it, { status: 'failed', error: 'INVALID_PHONE' });
-      else Object.assign(it, { status: 'sent', sentAt: Date.now() });
+      else {
+        Object.assign(it, { status: 'sent', sentAt: Date.now() });
+        simulateTracking(it);
+      }
       processed++;
       nextContact();
     }, 2200);
   }, processed === 0 ? 400 : 2500 + Math.random() * 2500);
+}
+// A few people read, some answer, one asks to stop (like the server's receipt/reply tracking)
+const REPLIES = ['Makasih ya! 🙏', 'Siap, nanti aku kabari', 'stop', 'Wah, sama-sama sehat ya'];
+function simulateTracking(it) {
+  const n = Number(it.id.slice(1));
+  if (n % 2) return;
+  setTimeout(() => { it.deliveredAt = it.readAt = Date.now(); }, 3000);
+  if (n % 3 === 0) {
+    setTimeout(() => {
+      const text = REPLIES[(n / 3) % REPLIES.length];
+      Object.assign(it, { reply: { text, at: Date.now() }, repliedAt: Date.now(), optOut: text === 'stop' });
+    }, 6000);
+  }
 }
 function startCampaign(list, account) {
   processed = 0; cooled = false;
@@ -91,6 +107,9 @@ const snapshot = () => {
   if (!camp) return { state: 'idle' };
   camp.sent = camp.items.filter((i) => i.status === 'sent').length;
   camp.failed = camp.items.filter((i) => i.status === 'failed').length;
+  camp.read = camp.items.filter((i) => i.readAt).length;
+  camp.replied = camp.items.filter((i) => i.repliedAt).length;
+  camp.optedOut = camp.items.filter((i) => i.optOut).length;
   return structuredClone(camp);
 };
 if (q.has('campaign')) startCampaign(contacts.slice(0, 40), 'personal');
@@ -197,6 +216,9 @@ async function handle(method, fullPath, body, type, onProgress) {
       return ok({ bubbles: body.tone === 'shorter' ? [out.join(' ')] : out.slice(0, body.maxBubbles) });
     }
     case 'GET /campaign': return ok(snapshot());
+    case 'GET /replies': return ok((camp?.items || []).filter((i) => i.reply)
+      .map((i) => ({ ref: null, phone: i.phone, name: i.name, campaignId: camp.id, text: i.reply.text, at: i.reply.at, optOut: !!i.optOut }))
+      .sort((a, b) => b.at - a.at));
     case 'POST /campaign': {
       if (!seg[1]) {
         if (camp && ['running', 'paused', 'cooling'].includes(camp.state)) return fail(409, 'CAMPAIGN_RUNNING');
@@ -216,7 +238,7 @@ async function handle(method, fullPath, body, type, onProgress) {
       if (seg[1] === 'resume' && camp.state === 'paused') { camp.state = 'running'; nextContact(); }
       if (seg[1] === 'stop') {
         clearTimeout(simT);
-        camp.items.forEach((i) => { if (i.status === 'typing') i.status = 'pending'; });
+        camp.items.forEach((i) => { if (i.status === 'sending') i.status = 'pending'; });
         Object.assign(camp, { state: 'stopped', phase: null, current: null, nextAt: null });
       }
       if (seg[1] === 'retry-failed') {

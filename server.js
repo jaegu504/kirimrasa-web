@@ -108,11 +108,10 @@ app.use(cors());
 
 // Web version (off unless APP_PASSWORD is set). Mounted before the 50 MB body parsers so its
 // routes use their own smaller limits; it also serves web/index.html at "/".
-if (process.env.APP_PASSWORD) {
-    require('./webapp').mount(app, {
-        ensureConnected, sendMessage, requestPairing, disconnectNode, nodeStatus, markUnavailable, SESSIONS_DIR, logger
-    });
-}
+// Returns the reply/receipt tracking hooks the socket events below feed.
+const web = process.env.APP_PASSWORD ? require('./webapp').mount(app, {
+    ensureConnected, sendMessage, requestPairing, disconnectNode, nodeStatus, markUnavailable, SESSIONS_DIR, logger
+}) : null;
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -443,7 +442,13 @@ async function getOrCreateSocket(nodeId, phoneNumber = null) {
                 saveMessageToStore(msg.key.id, msg.message);
             }
         }
+        if (web) {
+            const lidToPn = lid => sock.signalRepository?.lidMapping?.getPNForLID?.(lid);
+            web.onMessages(messages, lidToPn).catch(err => logger.warn({ nodeId, err: err.message }, 'Reply tracking failed'));
+        }
     });
+    sock.ev.on('messages.update', updates => web?.onUpdates(updates));
+    sock.ev.on('message-receipt.update', receipts => web?.onReceipts(receipts));
 
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect } = update;

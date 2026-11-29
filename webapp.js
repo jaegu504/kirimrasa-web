@@ -10,6 +10,7 @@ const path = require('path');
 const { createStore, writeAtomic } = require('./lib/store');
 const C = require('./lib/contacts');
 const M = require('./lib/message');
+const T = require('./lib/tracking');
 const { version } = require('./package.json');
 
 const ACCOUNTS = ['personal', 'business'];
@@ -19,6 +20,7 @@ const SESSION_MS = 30 * 24 * 3600 * 1000;
 const ACTIVE = ['running', 'paused', 'cooling'];
 const UPLOAD_ID = /^[a-f0-9]{32}$/;
 const MAX_FAILS = 5;
+const CATCHUP_EVERY_MS = 30 * 60000;
 const RELATIONSHIPS = ['OLD_FRIEND', 'NETWORK', 'PROSPECT'];
 
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
@@ -46,7 +48,8 @@ function mount(app, gw) {
         antiBan: M.normalizeAntiBan({}),
         aiTone: 'friendly',
         defaults: { company: '', custom1: '' },
-        personalMessages: false
+        personalMessages: false,
+        trackReplies: true
     };
     const sanitizeSettings = s => ({
         language: s.language === 'tr' ? 'tr' : 'id',
@@ -55,7 +58,8 @@ function mount(app, gw) {
         antiBan: M.normalizeAntiBan(isObj(s.antiBan) ? s.antiBan : {}),
         aiTone: TONES.includes(s.aiTone) ? s.aiTone : 'friendly',
         defaults: { company: str(s.defaults?.company), custom1: str(s.defaults?.custom1) },
-        personalMessages: s.personalMessages === true
+        personalMessages: s.personalMessages === true,
+        trackReplies: s.trackReplies !== false
     });
     const cleanBubbles = list => (Array.isArray(list) ? list : []).slice(0, 5).map(b => str(b, 4096));
     const sanitizeDraft = d => {
@@ -81,12 +85,13 @@ function mount(app, gw) {
     contacts.forEach(c => { c.relationship = c.relationship || ''; c.context = c.context || ''; }); // fields added later
     let draft = sanitizeDraft(db.read('draft.json', {}));
     let campaign = db.read('campaign.json', null);
+    let history = db.read('campaigns.json', []); // earlier campaigns, newest first, kept for tracking until purged
     let rt = null; // runtime of the active campaign: { paused, stopped, wake, onResume }
     if (campaign && ACTIVE.includes(campaign.state)) {
         // A restart shows the last state but does not resume sending
         campaign.state = 'stopped';
-        Object.assign(campaign, { phase: null, current: null, nextAt: null });
-        campaign.items.forEach(i => { if (i.status === 'typing') i.status = 'pending'; });
+        Object.assign(campaign, { phase: null, current: null, nextAt: null, finishedAt: Date.now() });
+        campaign.items.forEach(i => { if (i.status === 'sending' || i.status === 'typing') i.status = 'pending'; });
         db.write('campaign.json', campaign);
     }
 
@@ -110,7 +115,14 @@ function mount(app, gw) {
         const [exp, sig] = readCookie(req).split('.');
         return !!exp && !!sig && sameSecret(sig, sign(exp)) && Number(exp) > Date.now();
     };
-    const fails = new Map(); // ip -> failed login timestamps within the last minute
+    const fails = new Map(); // ip -> failed login or Bearer timestamps within the last minute
+    const lockedOut = ip => (fails.get(ip) || []).filter(t => Date.now() - t < 60000).length >= MAX_FAILS;
+    const noteFail = ip => {
+        if (fails.size > 10000) fails.clear();
+        fails.set(ip, [...(fails.get(ip) || []).filter(t => Date.now() - t < 60000), Date.now()]);
+    };
+    const API_KEY = (process.env.API_KEY || '').trim();
+    const bearer = req => ((req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1] || '').trim();
 
     // ---------- router ----------
     const api = express.Router();
@@ -122,11 +134,9 @@ function mount(app, gw) {
     api.post('/login', (req, res) => {
         const now = Date.now();
         const ip = req.ip || '';
-        const recent = (fails.get(ip) || []).filter(t => now - t < 60000);
-        if (recent.length >= MAX_FAILS) return fail(res, 429, 'TOO_MANY_TRIES');
+        if (lockedOut(ip)) return fail(res, 429, 'TOO_MANY_TRIES');
         if (!sameSecret(str(req.body?.password, 1000), PASSWORD)) {
-            if (fails.size > 10000) fails.clear();
-            fails.set(ip, [...recent, now]);
+            noteFail(ip);
             return fail(res, 401, 'BAD_PASSWORD');
         }
         fails.delete(ip);
@@ -142,7 +152,20 @@ function mount(app, gw) {
         res.json({ ok: true });
     });
 
-    api.use((req, res, next) => (loggedIn(req) ? next() : fail(res, 401, 'LOGIN_REQUIRED')));
+    // Cookie session, or "Authorization: Bearer <APP_PASSWORD or API_KEY>" for apps (Sapa) without
+    // cookies. A Bearer header is checked on its own and counts toward the same per-IP lockout.
+    api.use((req, res, next) => {
+        const token = bearer(req);
+        if (!token) return loggedIn(req) ? next() : fail(res, 401, 'LOGIN_REQUIRED');
+        const ip = req.ip || '';
+        if (lockedOut(ip)) return fail(res, 429, 'TOO_MANY_TRIES');
+        if (sameSecret(token, PASSWORD) || (API_KEY && sameSecret(token, API_KEY))) {
+            fails.delete(ip);
+            return next();
+        }
+        noteFail(ip);
+        return fail(res, 401, 'BAD_TOKEN');
+    });
 
     api.get('/me', (req, res) => res.json({ ok: true, version }));
 
@@ -382,19 +405,24 @@ function mount(app, gw) {
     });
 
     // ---------- campaign ----------
-    const view = () => {
-        if (!campaign) {
+    const view = (c = campaign) => {
+        if (!c) {
             return { id: null, title: null, state: 'idle', total: 0, sent: 0, failed: 0, current: null, phase: null, nextAt: null, items: [] };
         }
-        const { spec, ...pub } = campaign;
-        return pub;
+        const { spec, ...pub } = c;
+        return { ...pub, items: c.items.map(({ msgIds, ...i }) => i) };
     };
+    const allCampaigns = () => (campaign ? [campaign, ...history] : history);
+    let index = null; // T.buildIndex cache for receipts and replies; dropped whenever items change
+    const lookup = () => (index = index || T.buildIndex(allCampaigns()));
     const persist = () => {
-        campaign.total = campaign.items.length;
-        campaign.sent = campaign.items.filter(i => i.status === 'sent').length;
-        campaign.failed = campaign.items.filter(i => i.status === 'failed').length;
+        campaign.finishedAt = ['done', 'stopped'].includes(campaign.state) ? campaign.finishedAt || Date.now() : null;
+        T.recount(campaign);
+        index = null;
         db.write('campaign.json', campaign);
     };
+    const saveHistory = () => { index = null; db.write('campaigns.json', history); };
+    const persistAll = () => { if (campaign) persist(); saveHistory(); };
     const title = () => {
         const parts = Object.fromEntries(new Intl.DateTimeFormat(settings.language === 'tr' ? 'tr-TR' : 'id-ID', {
             day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
@@ -404,6 +432,11 @@ function mount(app, gw) {
     };
 
     api.get('/campaign', (req, res) => res.json(view()));
+    api.get('/campaign/:id', (req, res) => {
+        const c = allCampaigns().find(x => x.id === req.params.id);
+        return c ? res.json(view(c)) : fail(res, 404, 'NO_CAMPAIGN');
+    });
+    api.get('/replies', (req, res) => res.json(T.listReplies(allCampaigns(), Number(req.query.since) || 0)));
 
     api.post('/campaign', (req, res) => {
         if (campaign && ACTIVE.includes(campaign.state)) return fail(res, 409, 'CAMPAIGN_RUNNING');
@@ -416,7 +449,16 @@ function mount(app, gw) {
         let targets = Array.isArray(ids) ? all.filter(c => ids.includes(c.id)) : (selected.length ? selected : all);
         // "Tinjau per orang": the reviewed final text per person, sent exactly as reviewed
         let locked = null;
-        if (req.body?.recipients !== undefined) {
+        const raw = req.body?.recipients;
+        // Direct recipients from another app (Sapa): phone and final text given, no server contact
+        const direct = Array.isArray(raw) && raw.length > 0 && raw.every(r => isObj(r) && r.contactId === undefined);
+        if (direct) {
+            const d = M.sanitizeDirect(raw, p => C.normalizePhone(p, settings.defaultCountry));
+            if (!d.list) return res.status(400).json({ error: d.code, code: d.code, ...(d.ref ? { ref: d.ref } : {}) });
+            locked = new Map(d.list.map(r => [r.ref, r.bubbles]));
+            targets = d.list.map(r => ({ id: r.ref, ref: r.ref, name: r.name, phone: r.phone })); // id = ref keys `locked`
+            if (spec.attachments.length === 0 && d.list.every(r => r.bubbles.every(x => !x.trim()))) return fail(res, 400, 'EMPTY_MESSAGE');
+        } else if (raw !== undefined) {
             locked = M.sanitizeRecipients(req.body.recipients, new Set(contacts.map(c => c.id)));
             if (!locked) return fail(res, 400, 'BAD_RECIPIENTS');
             targets = [...locked.keys()].map(id => contacts.find(c => c.id === id));
@@ -426,15 +468,24 @@ function mount(app, gw) {
         const usable = spec.account === 'dual' ? ACCOUNTS.some(linked) : linked(spec.account);
         if (!usable) return fail(res, 400, 'NOT_CONNECTED');
 
-        draft = spec; // kept as "last sent" so the composer reopens with it
-        db.write('draft.json', draft);
+        if (!direct) {
+            draft = spec; // kept as "last sent" so the composer reopens with it
+            db.write('draft.json', draft);
+        }
+        if (campaign) {
+            const { spec: _old, ...done } = campaign; // the locked texts are not needed any more
+            history = [{ ...done, finishedAt: done.finishedAt || Date.now() }, ...history].slice(0, 50);
+            saveHistory();
+        }
         campaign = {
             id: 'c_' + crypto.randomBytes(6).toString('hex'),
             title: title(),
             state: 'running', total: 0, sent: 0, failed: 0, current: null, phase: null, nextAt: null,
+            createdAt: Date.now(),
             items: targets.map((c, idx) => ({
                 id: `i_${idx}`,
-                contactId: c.id,
+                ref: c.ref || null,
+                contactId: c.ref ? null : c.id,
                 name: c.name.replace(/\(.*?\)/g, '').trim() || c.phone,
                 phone: c.phone,
                 status: 'pending', error: null, sentAt: null,
@@ -550,7 +601,12 @@ function mount(app, gw) {
             } catch (_) {}
             return ok;
         };
-        const sendStep = async (account, phone, step) => {
+        // Keeps the WhatsApp message ids so delivery/read receipts can be matched to the item
+        const keepId = (ids, sent) => {
+            if (sent?.key?.id) { ids.push(sent.key.id); index = null; }
+            return sent;
+        };
+        const sendStep = async (account, phone, step, ids) => {
             let media = null;
             if (step.attachment) {
                 const meta = readMeta(step.attachment.uploadId);
@@ -559,10 +615,10 @@ function mount(app, gw) {
             }
             // Audio carries no caption on WhatsApp: send the bubble text first so it isn't lost
             if (media && step.text.trim() && (/^audio\//.test(media.mimeType) || /\.(mp3|ogg|wav|m4a|aac)$/i.test(media.fileName))) {
-                await gw.sendMessage(account, phone, step.text, null);
-                return gw.sendMessage(account, phone, '', media);
+                keepId(ids, await gw.sendMessage(account, phone, step.text, null));
+                return keepId(ids, await gw.sendMessage(account, phone, '', media));
             }
-            return gw.sendMessage(account, phone, step.text, media);
+            return keepId(ids, await gw.sendMessage(account, phone, step.text, media));
         };
 
         // Pause ourselves when the account looks unhealthy, as the app does (idea from OpenWA)
@@ -586,7 +642,7 @@ function mount(app, gw) {
                 return;
             }
             const ab = M.normalizeAntiBan(settings.antiBan); // live, like the app reads AntiBanSettings each round
-            const processed = c.items.filter(i => i.status === 'sent' || i.status === 'failed').length;
+            const processed = c.items.filter(i => ['sent', 'failed', 'skipped'].includes(i.status)).length;
             if (processed > 0 && !skipWait) {
                 const cooling = processed % ab.batchSize === 0;
                 setPhase(cooling ? 'cooldown' : 'waiting');
@@ -594,7 +650,7 @@ function mount(app, gw) {
             }
 
             c.current = item.name;
-            item.status = 'typing';
+            item.status = 'sending';
             setPhase('typing');
             const finish = (status, error) => {
                 Object.assign(item, { status, error: error || null, sentAt: status === 'sent' ? Date.now() : null });
@@ -630,7 +686,7 @@ function mount(app, gw) {
                 if (r.stopped) break;
                 setPhase('sending');
                 try {
-                    await sendStep(item.account, item.phone, steps[k]);
+                    await sendStep(item.account, item.phone, steps[k], item.msgIds = item.msgIds || []);
                     sentAny = true;
                 } catch (err) {
                     error = err.code || err.message || 'SEND_FAILED';
@@ -644,7 +700,8 @@ function mount(app, gw) {
                 else { item.status = 'pending'; persist(); }
                 break;
             }
-            finish(error ? 'failed' : 'sent', error);
+            // No WhatsApp on that number: skipped, not failed (retrying cannot help)
+            finish(error === 'NOT_ON_WHATSAPP' ? 'skipped' : error ? 'failed' : 'sent', error);
 
             // A number without WhatsApp says nothing about the account, and nothing was sent to it
             skipWait = error === 'NOT_ON_WHATSAPP';
@@ -673,6 +730,57 @@ function mount(app, gw) {
 
     app.use(express.static(path.join(__dirname, 'web')));
     app.use('/app/api', api);
+
+    // ---------- reply & read tracking (fed by server.js socket events) ----------
+    const purge = () => {
+        if (T.purgeExpired(allCampaigns())) persistAll();
+    };
+    // The socket closes after 2 idle minutes so the phone keeps its notifications. While a recent
+    // campaign may get answers, open it briefly every 30 minutes so offline replies and receipts flow in.
+    const catchUp = () => {
+        for (const account of T.catchUpAccounts(allCampaigns(), settings.trackReplies)) gw.ensureConnected(account).catch(() => {});
+    };
+    purge();
+    setInterval(() => { purge(); catchUp(); }, CATCHUP_EVERY_MS).unref();
+
+    return {
+        /** messages.upsert: replies from campaign recipients. lidToPn maps "…@lid" to a phone JID. */
+        async onMessages(messages, lidToPn) {
+            if (!settings.trackReplies) return;
+            let changed = false;
+            for (const msg of messages || []) {
+                if (!msg?.key || msg.key.fromMe) continue;
+                const content = T.replyContent(msg.message);
+                if (!content) continue;
+                const phone = await T.senderPhone(msg.key, lidToPn);
+                if (phone && T.applyReply(lookup(), phone, content.text, T.toMs(msg.messageTimestamp) || Date.now())) changed = true;
+            }
+            if (changed) persistAll();
+        },
+        /** messages.update: status 3 = delivered, 4 = read, 5 = played. */
+        onUpdates(updates) {
+            if (!settings.trackReplies) return;
+            let changed = false;
+            for (const u of updates || []) {
+                const status = u?.update?.status;
+                if (!(status >= T.DELIVERY_ACK)) continue;
+                if (T.applyReceipt(lookup(), u.key?.id, { delivered: true, read: status >= T.READ, at: Date.now() })) changed = true;
+            }
+            if (changed) persistAll();
+        },
+        /** message-receipt.update: per-user receipts with timestamps in seconds. */
+        onReceipts(receipts) {
+            if (!settings.trackReplies) return;
+            let changed = false;
+            for (const r of receipts || []) {
+                const read = T.toMs(r?.receipt?.readTimestamp);
+                const delivered = T.toMs(r?.receipt?.receiptTimestamp);
+                if (!read && !delivered) continue;
+                if (T.applyReceipt(lookup(), r.key?.id, { delivered: true, read: !!read, at: read || delivered })) changed = true;
+            }
+            if (changed) persistAll();
+        }
+    };
 }
 
 module.exports = { mount };
