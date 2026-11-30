@@ -28,7 +28,27 @@ const str = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : '');
 const fail = (res, status, code) => res.status(status).json({ error: code, code });
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-function mount(app, gw) {
+function mount(app, gateway) {
+    // The Kirimrasa Android app links WhatsApp as node-personal-01 / node-business-02 on this same
+    // gateway; the web app and Sapa call those accounts personal / business. When only the app's
+    // session is logged in, use it, so a WhatsApp linked in the app needs no second pairing here.
+    const ANDROID_NODE = { personal: 'node-personal-01', business: 'node-business-02' };
+    const hasCreds = id => {
+        try {
+            return JSON.parse(fs.readFileSync(path.join(gateway.SESSIONS_DIR, `node_${id}`, 'creds.json'), 'utf8'))?.registered === true;
+        } catch (_) {
+            return false;
+        }
+    };
+    const nodeFor = id => (ANDROID_NODE[id] && !hasCreds(id) && hasCreds(ANDROID_NODE[id]) ? ANDROID_NODE[id] : id);
+    const gw = {
+        ...gateway,
+        nodeStatus: id => gateway.nodeStatus(nodeFor(id)),
+        ensureConnected: id => gateway.ensureConnected(nodeFor(id)),
+        sendMessage: (id, ...rest) => gateway.sendMessage(nodeFor(id), ...rest),
+        disconnectNode: id => gateway.disconnectNode(nodeFor(id)),
+        // requestPairing stays as is: a new link from the web is stored under personal / business
+    };
     const PASSWORD = process.env.APP_PASSWORD;
     const SECRET = crypto.createHash('sha256').update(`${process.env.API_KEY || ''}\0${PASSWORD}`).digest();
     const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
@@ -201,7 +221,7 @@ function mount(app, gw) {
     const linked = id => gw.nodeStatus(id).registered;
     const credsPhone = id => {
         try {
-            const creds = JSON.parse(fs.readFileSync(path.join(gw.SESSIONS_DIR, `node_${id}`, 'creds.json'), 'utf8'));
+            const creds = JSON.parse(fs.readFileSync(path.join(gw.SESSIONS_DIR, `node_${nodeFor(id)}`, 'creds.json'), 'utf8'));
             return (creds?.me?.id || '').split(/[:@]/)[0] || null;
         } catch (_) {
             return null;
