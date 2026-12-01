@@ -1,7 +1,7 @@
 'use strict';
 
 // Kirimrasa web version: static UI from web/ and the cookie-authenticated JSON API under
-// /app/api (contract: WEB_API.md). Mounted by server.js only when APP_PASSWORD is set.
+// /app/api (contract: WEB_API.md). Mounted by server.js when APP_PASSWORD or API_KEY is set.
 
 const express = require('express');
 const crypto = require('crypto');
@@ -49,7 +49,8 @@ function mount(app, gateway) {
         disconnectNode: id => gateway.disconnectNode(nodeFor(id)),
         // requestPairing stays as is: a new link from the web is stored under personal / business
     };
-    const PASSWORD = process.env.APP_PASSWORD;
+    // A gateway without APP_PASSWORD (the Kirimrasa app's own server) logs in with its API_KEY.
+    const PASSWORD = process.env.APP_PASSWORD || process.env.API_KEY;
     const SECRET = crypto.createHash('sha256').update(`${process.env.API_KEY || ''}\0${PASSWORD}`).digest();
     const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
     const UPLOADS = path.join(DATA_DIR, 'uploads');

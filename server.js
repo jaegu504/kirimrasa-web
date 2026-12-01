@@ -106,10 +106,11 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
 
 app.use(cors());
 
-// Web version (off unless APP_PASSWORD is set). Mounted before the 50 MB body parsers so its
+// Web version (on when APP_PASSWORD or API_KEY is set; a gateway with only API_KEY then serves Sapa
+// with that key as its password, so any Kirimrasa gateway works with Sapa banyak). Mounted before the 50 MB body parsers so its
 // routes use their own smaller limits; it also serves web/index.html at "/".
 // Returns the reply/receipt tracking hooks the socket events below feed.
-const web = process.env.APP_PASSWORD ? require('./webapp').mount(app, {
+const web = process.env.APP_PASSWORD || process.env.API_KEY ? require('./webapp').mount(app, {
     ensureConnected, sendMessage, requestPairing, disconnectNode, nodeStatus, markUnavailable, SESSIONS_DIR, logger
 }) : null;
 
