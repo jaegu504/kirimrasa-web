@@ -37,6 +37,7 @@ Two fixed node ids on this server: `personal` and `business`.
 - `GET /app/api/accounts` → `[{ id: "personal"|"business", status: "CONNECTED"|"STANDBY"|"CONNECTING"|"PAIRING"|"DISCONNECTED", phone: "62812..."|null }]`
   STANDBY means linked but the socket is idle-closed (treat as linked in the UI).
 - `POST /app/api/accounts/:id/pair` `{ phone }` → `{ code: "ABCD1234" }` (8-char pairing code). Already linked → `409 { code: "ALREADY_CONNECTED" }`.
+  Before asking WhatsApp for a code, the server looks for a session already logged in on this server with that phone (for example the Kirimrasa app's `node-personal-01`). If found, the account uses it → `{ linked: true, phone }` (no code), kept in `DATA_DIR/links.json`. `disconnect` on such a borrowed account only removes the link; on the app's own session reached through the personal/business alias it answers `409 { code: "SHARED_SESSION" }` instead of logging the app out.
 - `POST /app/api/accounts/:id/check` → `{ ready: bool }` (wakes an idle socket and waits until WhatsApp accepts it; the readiness test).
 - `POST /app/api/accounts/:id/disconnect` → `{ ok: true }` (logs out and deletes the session).
 

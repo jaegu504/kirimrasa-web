@@ -33,14 +33,33 @@ function mount(app, gateway) {
     // gateway; the web app and Sapa call those accounts personal / business. When only the app's
     // session is logged in, use it, so a WhatsApp linked in the app needs no second pairing here.
     const ANDROID_NODE = { personal: 'node-personal-01', business: 'node-business-02' };
-    const hasCreds = id => {
+    const readCreds = id => {
         try {
-            return JSON.parse(fs.readFileSync(path.join(gateway.SESSIONS_DIR, `node_${id}`, 'creds.json'), 'utf8'))?.registered === true;
+            return JSON.parse(fs.readFileSync(path.join(gateway.SESSIONS_DIR, `node_${id}`, 'creds.json'), 'utf8'));
         } catch (_) {
-            return false;
+            return null;
         }
     };
-    const nodeFor = id => (ANDROID_NODE[id] && !hasCreds(id) && hasCreds(ANDROID_NODE[id]) ? ANDROID_NODE[id] : id);
+    const hasCreds = id => readCreds(id)?.registered === true;
+    // Accounts that borrow a session already logged in on this server (found by phone number when pairing),
+    // e.g. the same WhatsApp the Kirimrasa app linked. Kept in DATA_DIR/links.json.
+    let links = {};
+    const nodeFor = id => {
+        if (links[id] && hasCreds(links[id])) return links[id];
+        return ANDROID_NODE[id] && !hasCreds(id) && hasCreds(ANDROID_NODE[id]) ? ANDROID_NODE[id] : id;
+    };
+    /** A logged-in session on this server for that phone (digits with country code), or null. */
+    const nodeWithPhone = phone => {
+        let dirs = [];
+        try {
+            dirs = fs.readdirSync(gateway.SESSIONS_DIR).filter(d => d.startsWith('node_'));
+        } catch (_) {}
+        for (const d of dirs) {
+            const creds = readCreds(d.slice(5));
+            if (creds?.registered && (creds.me?.id || '').split(/[:@]/)[0] === phone) return d.slice(5);
+        }
+        return null;
+    };
     const gw = {
         ...gateway,
         nodeStatus: id => gateway.nodeStatus(nodeFor(id)),
@@ -53,6 +72,14 @@ function mount(app, gateway) {
     const PASSWORD = process.env.APP_PASSWORD || process.env.API_KEY;
     const SECRET = crypto.createHash('sha256').update(`${process.env.API_KEY || ''}\0${PASSWORD}`).digest();
     const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+    const LINKS_FILE = path.join(DATA_DIR, 'links.json');
+    try {
+        links = JSON.parse(fs.readFileSync(LINKS_FILE, 'utf8')) || {};
+    } catch (_) {}
+    const saveLinks = () => {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        writeAtomic(LINKS_FILE, JSON.stringify(links));
+    };
     const UPLOADS = path.join(DATA_DIR, 'uploads');
     const AI_URL = process.env.AI_URL || 'https://kirimrasa.jaegu108.workers.dev';
     fs.mkdirSync(UPLOADS, { recursive: true });
@@ -242,6 +269,13 @@ function mount(app, gateway) {
         const phone = C.normalizePhone(req.body?.phone, settings.defaultCountry);
         if (!phone) return fail(res, 400, 'INVALID_PHONE');
         if (linked(req.params.id)) return fail(res, 409, 'ALREADY_CONNECTED');
+        // This number is already logged in on this server (for example in the Kirimrasa app): use that session
+        const node = nodeWithPhone(phone);
+        if (node) {
+            links[req.params.id] = node;
+            saveLinks();
+            return res.json({ linked: true, phone });
+        }
         let result;
         try {
             result = await gw.requestPairing(req.params.id, phone);
@@ -261,6 +295,13 @@ function mount(app, gateway) {
     }));
 
     api.post('/accounts/:id/disconnect', checkAccount, wrap(async (req, res) => {
+        // A borrowed session belongs to someone else (the Kirimrasa app): only drop the link, never log it out
+        if (links[req.params.id]) {
+            delete links[req.params.id];
+            saveLinks();
+            return res.json({ ok: true });
+        }
+        if (nodeFor(req.params.id) !== req.params.id) return fail(res, 409, 'SHARED_SESSION');
         await gw.disconnectNode(req.params.id);
         res.json({ ok: true });
     }));
